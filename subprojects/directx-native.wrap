@@ -1,0 +1,7 @@
+[wrap-git]
+url = https://github.com/osy/directx-native.git
+revision = 5f17578dafb97d107abcc81d4e439bcc27d3ae88
+depth = 1
+
+[provide]
+dependency_names = directx-native, directx-native-headers
