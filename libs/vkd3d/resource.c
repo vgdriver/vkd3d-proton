@@ -4686,7 +4686,7 @@ static HRESULT d3d12_resource_build_native_shared_descriptor(struct d3d12_resour
     descriptor->meta.sample_count = resource->desc.SampleDesc.Count;
     descriptor->meta.sample_quality = resource->desc.SampleDesc.Quality;
     descriptor->meta.usage = D3D11_USAGE_DEFAULT;
-    descriptor->meta.bind_flags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    descriptor->meta.bind_flags = D3D11_BIND_SHADER_RESOURCE;
     descriptor->meta.cpu_access_flags = 0;
     descriptor->meta.misc_flags = D3D11_RESOURCE_MISC_SHARED;
     descriptor->meta.texture_layout = D3D11_TEXTURE_LAYOUT_UNDEFINED;
