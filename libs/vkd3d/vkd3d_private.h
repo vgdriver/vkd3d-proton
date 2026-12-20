@@ -142,6 +142,7 @@ struct vkd3d_vulkan_info
     bool KHR_external_semaphore_win32;
     bool KHR_external_memory_fd;
     bool EXT_external_memory_dma_buf;
+    bool EXT_image_drm_format_modifier;
     bool KHR_present_wait2;
     bool KHR_present_id2;
     bool KHR_present_wait;
@@ -1102,7 +1103,8 @@ enum vkd3d_resource_flag
     VKD3D_RESOURCE_COPY_QUEUE_COMPATIBLE  = (1u << 10),
     VKD3D_RESOURCE_INPUT_ATTACHMENT       = (1u << 11),
     /* Native-only: shared resource exports its dmabuf with LINEAR tiling. */
-    VKD3D_RESOURCE_LINEAR_DMABUF_EXPORT   = (1u << 12)
+    VKD3D_RESOURCE_LINEAR_DMABUF_EXPORT   = (1u << 12),
+    VKD3D_RESOURCE_DRM_FORMAT_MODIFIER    = (1u << 13),
 };
 
 #define VKD3D_INVALID_TILE_INDEX (~0u)

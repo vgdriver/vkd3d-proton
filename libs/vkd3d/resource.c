@@ -638,8 +638,188 @@ struct vkd3d_image_create_info
     VkExternalMemoryImageCreateInfo external_info;
     VkImageFormatListCreateInfo format_list;
     VkImageAlignmentControlCreateInfoMESA image_alignment_control;
+#ifndef _WIN32
+    uint64_t drm_modifiers[32];
+    VkImageDrmFormatModifierListCreateInfoEXT modifier_list;
+#endif
     VkImageCreateInfo image_info;
 };
+
+#ifndef _WIN32
+static VkFormatFeatureFlags vkd3d_image_usage_to_format_features(VkImageUsageFlags usage)
+{
+    VkFormatFeatureFlags features = 0;
+
+    if (usage & VK_IMAGE_USAGE_SAMPLED_BIT)
+        features |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    if (usage & VK_IMAGE_USAGE_STORAGE_BIT)
+        features |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    if (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+        features |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+    if (usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)
+        features |= VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    if (usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+        features |= VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
+    if (usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+        features |= VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+
+    return features;
+}
+
+static uint32_t vkd3d_collect_dmabuf_modifiers(struct d3d12_device *device,
+        const VkImageCreateInfo *image_info,
+        const VkDrmFormatModifierPropertiesEXT *props, uint32_t prop_count,
+        bool require_linear, uint64_t *out_modifiers, uint32_t max_modifiers)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkFormatFeatureFlags required_features = vkd3d_image_usage_to_format_features(image_info->usage);
+    uint32_t count = 0;
+    uint32_t i;
+
+    for (i = 0; i < prop_count && count < max_modifiers; ++i)
+    {
+        VkPhysicalDeviceImageDrmFormatModifierInfoEXT mod_info;
+        VkPhysicalDeviceExternalImageFormatInfo ext_info;
+        VkPhysicalDeviceImageFormatInfo2 img_info;
+        VkExternalImageFormatProperties ext_props;
+        VkImageFormatProperties2 img_props;
+        VkExternalMemoryFeatureFlags ext_features;
+        const VkImageFormatProperties *limits;
+
+        if ((props[i].drmFormatModifierTilingFeatures & required_features) != required_features)
+            continue;
+        if (require_linear && props[i].drmFormatModifier != 0)
+            continue;
+        if (!props[i].drmFormatModifierPlaneCount || props[i].drmFormatModifierPlaneCount > DXN_SHARED_MAX_PLANES)
+            continue;
+
+        memset(&mod_info, 0, sizeof(mod_info));
+        mod_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT;
+        mod_info.drmFormatModifier = props[i].drmFormatModifier;
+        mod_info.sharingMode = image_info->sharingMode;
+        mod_info.queueFamilyIndexCount = image_info->queueFamilyIndexCount;
+        mod_info.pQueueFamilyIndices = image_info->pQueueFamilyIndices;
+
+        memset(&ext_info, 0, sizeof(ext_info));
+        ext_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO;
+        ext_info.pNext = &mod_info;
+        ext_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+
+        memset(&img_info, 0, sizeof(img_info));
+        img_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+        img_info.pNext = &ext_info;
+        img_info.format = image_info->format;
+        img_info.type = image_info->imageType;
+        img_info.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+        img_info.usage = image_info->usage;
+        img_info.flags = image_info->flags;
+
+        memset(&ext_props, 0, sizeof(ext_props));
+        ext_props.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES;
+
+        memset(&img_props, 0, sizeof(img_props));
+        img_props.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+        img_props.pNext = &ext_props;
+
+        if (VK_CALL(vkGetPhysicalDeviceImageFormatProperties2(device->vk_physical_device, &img_info, &img_props)) != VK_SUCCESS)
+            continue;
+
+        ext_features = ext_props.externalMemoryProperties.externalMemoryFeatures;
+        limits = &img_props.imageFormatProperties;
+
+        if ((ext_features & (VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)) !=
+                (VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT))
+            continue;
+        if (image_info->extent.width > limits->maxExtent.width ||
+                image_info->extent.height > limits->maxExtent.height ||
+                image_info->extent.depth > limits->maxExtent.depth ||
+                image_info->mipLevels > limits->maxMipLevels ||
+                image_info->arrayLayers > limits->maxArrayLayers)
+            continue;
+
+        out_modifiers[count++] = props[i].drmFormatModifier;
+    }
+
+    return count;
+}
+
+static uint32_t vkd3d_select_dmabuf_modifiers(struct d3d12_device *device,
+        const VkImageCreateInfo *image_info, bool force_linear,
+        uint64_t *out_modifiers, uint32_t max_modifiers)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkDrmFormatModifierPropertiesListEXT mod_list;
+    VkDrmFormatModifierPropertiesEXT *props;
+    VkFormatProperties2 format_props;
+    uint32_t count = 0;
+
+    memset(&mod_list, 0, sizeof(mod_list));
+    mod_list.sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT;
+
+    memset(&format_props, 0, sizeof(format_props));
+    format_props.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+    format_props.pNext = &mod_list;
+
+    VK_CALL(vkGetPhysicalDeviceFormatProperties2(device->vk_physical_device, image_info->format, &format_props));
+    if (!mod_list.drmFormatModifierCount)
+        return 0;
+
+    if (!(props = vkd3d_calloc(mod_list.drmFormatModifierCount, sizeof(*props))))
+        return 0;
+
+    mod_list.pDrmFormatModifierProperties = props;
+    VK_CALL(vkGetPhysicalDeviceFormatProperties2(device->vk_physical_device, image_info->format, &format_props));
+
+    count = vkd3d_collect_dmabuf_modifiers(device, image_info, props, mod_list.drmFormatModifierCount,
+            force_linear, out_modifiers, max_modifiers);
+    if (!count && force_linear)
+        count = vkd3d_collect_dmabuf_modifiers(device, image_info, props, mod_list.drmFormatModifierCount,
+                false, out_modifiers, max_modifiers);
+
+    vkd3d_free(props);
+    return count;
+}
+
+static uint32_t vkd3d_get_dmabuf_modifier_plane_count(struct d3d12_device *device,
+        VkFormat format, uint64_t modifier)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkDrmFormatModifierPropertiesListEXT mod_list;
+    VkDrmFormatModifierPropertiesEXT *props;
+    VkFormatProperties2 format_props;
+    uint32_t plane_count = 0;
+    uint32_t i;
+
+    memset(&mod_list, 0, sizeof(mod_list));
+    mod_list.sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT;
+
+    memset(&format_props, 0, sizeof(format_props));
+    format_props.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+    format_props.pNext = &mod_list;
+
+    VK_CALL(vkGetPhysicalDeviceFormatProperties2(device->vk_physical_device, format, &format_props));
+    if (!mod_list.drmFormatModifierCount)
+        return 0;
+
+    if (!(props = vkd3d_calloc(mod_list.drmFormatModifierCount, sizeof(*props))))
+        return 0;
+
+    mod_list.pDrmFormatModifierProperties = props;
+    VK_CALL(vkGetPhysicalDeviceFormatProperties2(device->vk_physical_device, format, &format_props));
+
+    for (i = 0; i < mod_list.drmFormatModifierCount; ++i)
+    {
+        if (props[i].drmFormatModifier == modifier)
+        {
+            plane_count = props[i].drmFormatModifierPlaneCount;
+            break;
+        }
+    }
+
+    vkd3d_free(props);
+    return plane_count;
+}
+#endif
 
 static bool d3d12_device_should_use_image_compression_control(struct d3d12_device *device)
 {
@@ -1189,6 +1369,30 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
         alignment_control->maximumRequestedAlignment = candidate_alignment;
         vk_prepend_struct(image_info, alignment_control);
     }
+
+#ifndef _WIN32
+    if (resource && (resource->heap_flags & D3D12_HEAP_FLAG_SHARED) &&
+            desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+            desc->SampleDesc.Count == 1 &&
+            device->vk_info.KHR_external_memory_fd &&
+            device->vk_info.EXT_external_memory_dma_buf &&
+            device->vk_info.EXT_image_drm_format_modifier)
+    {
+        uint32_t modifier_count = vkd3d_select_dmabuf_modifiers(device, image_info,
+                !!(resource->flags & VKD3D_RESOURCE_LINEAR_DMABUF_EXPORT),
+                create_info->drm_modifiers, ARRAY_SIZE(create_info->drm_modifiers));
+
+        if (modifier_count)
+        {
+            image_info->tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+            create_info->modifier_list.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT;
+            create_info->modifier_list.drmFormatModifierCount = modifier_count;
+            create_info->modifier_list.pDrmFormatModifiers = create_info->drm_modifiers;
+            vk_prepend_struct(image_info, &create_info->modifier_list);
+            resource->flags |= VKD3D_RESOURCE_DRM_FORMAT_MODIFIER;
+        }
+    }
+#endif
 
     return S_OK;
 }
@@ -4615,11 +4819,14 @@ static HRESULT d3d12_resource_build_native_shared_descriptor(struct d3d12_resour
         struct d3d12_device *device, dxn_shared_texture **out_descriptor)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    uint64_t drm_modifier = 0; /* DRM_FORMAT_MOD_LINEAR */
     dxn_shared_texture *descriptor;
     VkImageSubresource subresource;
     VkMemoryGetFdInfoKHR fd_info;
     VkSubresourceLayout layout;
+    uint32_t plane_count = 1;
     int fd = -1;
+    uint32_t i;
     VkResult vr;
 
     if (!device->vk_info.KHR_external_memory_fd || !device->vk_info.EXT_external_memory_dma_buf)
@@ -4634,10 +4841,10 @@ static HRESULT d3d12_resource_build_native_shared_descriptor(struct d3d12_resour
         return E_NOTIMPL;
     }
 
-    if (!(resource->flags & VKD3D_RESOURCE_LINEAR_DMABUF_EXPORT))
+    if (!(resource->flags & (VKD3D_RESOURCE_LINEAR_DMABUF_EXPORT | VKD3D_RESOURCE_DRM_FORMAT_MODIFIER)))
     {
         FIXME("dmabuf export of OPTIMAL tiling shared resources is not implemented; "
-                "create the resource with VKD3D_HEAP_FLAG_EXPORT_LINEAR_DMABUF.\n");
+                "create the resource with VKD3D_HEAP_FLAG_EXPORT_LINEAR_DMABUF or enable VK_EXT_image_drm_format_modifier.\n");
         return E_NOTIMPL;
     }
 
@@ -4672,9 +4879,34 @@ static HRESULT d3d12_resource_build_native_shared_descriptor(struct d3d12_resour
         return E_OUTOFMEMORY;
     }
 
-    memset(&subresource, 0, sizeof(subresource));
-    subresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    VK_CALL(vkGetImageSubresourceLayout(device->vk_device, resource->res.vk_image, &subresource, &layout));
+    if (resource->flags & VKD3D_RESOURCE_DRM_FORMAT_MODIFIER)
+    {
+        VkImageDrmFormatModifierPropertiesEXT modifier_props;
+
+        memset(&modifier_props, 0, sizeof(modifier_props));
+        modifier_props.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT;
+
+        if ((vr = VK_CALL(vkGetImageDrmFormatModifierPropertiesEXT(device->vk_device,
+                resource->res.vk_image, &modifier_props))) < 0)
+        {
+            ERR("Failed to query DRM format modifier for image, vr %d.\n", vr);
+            close(fd);
+            vkd3d_free(descriptor);
+            return hresult_from_vk_result(vr);
+        }
+
+        drm_modifier = modifier_props.drmFormatModifier;
+        plane_count = vkd3d_get_dmabuf_modifier_plane_count(device,
+                resource->format->vk_format, drm_modifier);
+        if (!plane_count || plane_count > DXN_SHARED_MAX_PLANES)
+        {
+            ERR("Unsupported DRM format modifier plane count %u for modifier %#"PRIx64".\n",
+                    plane_count, drm_modifier);
+            close(fd);
+            vkd3d_free(descriptor);
+            return E_FAIL;
+        }
+    }
 
     DXN_SHARED_INIT(descriptor, DXN_SHARED_TEXTURE_MAGIC);
 
@@ -4691,10 +4923,18 @@ static HRESULT d3d12_resource_build_native_shared_descriptor(struct d3d12_resour
     descriptor->meta.misc_flags = D3D11_RESOURCE_MISC_SHARED;
     descriptor->meta.texture_layout = D3D11_TEXTURE_LAYOUT_UNDEFINED;
 
-    descriptor->drm_modifier = 0; /* DRM_FORMAT_MOD_LINEAR */
-    descriptor->plane_count = 1;
-    descriptor->planes[0].offset = layout.offset;
-    descriptor->planes[0].pitch = layout.rowPitch;
+    descriptor->drm_modifier = drm_modifier;
+    descriptor->plane_count = plane_count;
+    for (i = 0; i < plane_count; ++i)
+    {
+        memset(&subresource, 0, sizeof(subresource));
+        subresource.aspectMask = (resource->flags & VKD3D_RESOURCE_DRM_FORMAT_MODIFIER)
+                ? (VkImageAspectFlags)(VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT << i)
+                : VK_IMAGE_ASPECT_COLOR_BIT;
+        VK_CALL(vkGetImageSubresourceLayout(device->vk_device, resource->res.vk_image, &subresource, &layout));
+        descriptor->planes[i].offset = layout.offset;
+        descriptor->planes[i].pitch = layout.rowPitch;
+    }
     descriptor->size = resource->mem.device_allocation.size;
     descriptor->fd = fd;
 

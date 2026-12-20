@@ -341,6 +341,9 @@ VK_DEVICE_EXT_PFN(vkGetRenderingAreaGranularityKHR)
 VK_DEVICE_EXT_PFN(vkGetDeviceImageSubresourceLayoutKHR)
 VK_DEVICE_EXT_PFN(vkGetImageSubresourceLayout2KHR)
 
+/* VK_EXT_image_drm_format_modifier */
+VK_DEVICE_EXT_PFN(vkGetImageDrmFormatModifierPropertiesEXT)
+
 /* VK_AMD_buffer_marker */
 VK_DEVICE_EXT_PFN(vkCmdWriteBufferMarkerAMD)
 VK_DEVICE_EXT_PFN(vkCmdWriteBufferMarker2AMD)
