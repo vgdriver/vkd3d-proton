@@ -19710,8 +19710,19 @@ static bool d3d12_command_list_add_render_pass_resolve(struct d3d12_command_list
         region.srcOffset.y = subresource_args->SrcRect.top;
         region.dstOffset.x = subresource_args->DstX;
         region.dstOffset.y = subresource_args->DstY;
-        region.extent.width = (uint32_t)(subresource_args->SrcRect.right - subresource_args->SrcRect.left);
-        region.extent.height = (uint32_t)(subresource_args->SrcRect.bottom - subresource_args->SrcRect.top);
+        if (!subresource_args->SrcRect.left && !subresource_args->SrcRect.top &&
+                !subresource_args->SrcRect.right && !subresource_args->SrcRect.bottom)
+        {
+            VkExtent3D full_extent = d3d12_resource_desc_get_vk_subresource_extent(
+                    &resolve->src_resource->desc, resolve->src_resource->format, &region.srcSubresource);
+            region.extent.width = full_extent.width;
+            region.extent.height = full_extent.height;
+        }
+        else
+        {
+            region.extent.width = (uint32_t)(subresource_args->SrcRect.right - subresource_args->SrcRect.left);
+            region.extent.height = (uint32_t)(subresource_args->SrcRect.bottom - subresource_args->SrcRect.top);
+        }
         region.extent.depth = 1u;
 
         /* Merge with existing mip region if possible. To keep things simple, only consider

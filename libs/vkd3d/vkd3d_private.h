@@ -1230,6 +1230,9 @@ struct d3d12_resource
     /* Lazily built descriptor returned by ID3D12Device::CreateSharedHandle on
      * native builds.  Owned by the resource (including the dmabuf fd). */
     dxn_shared_texture *native_shared_descriptor;
+    /* Transient import descriptor used during d3d12_resource_create_committed
+     * for OpenSharedHandle on native builds. */
+    const dxn_shared_texture *native_import_descriptor;
 #endif
 };
 

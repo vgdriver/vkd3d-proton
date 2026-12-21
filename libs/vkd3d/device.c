@@ -7898,7 +7898,71 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_OpenSharedHandle(d3d12_device_ifac
     FIXME("Opening shared handle type %s unsupported\n", debugstr_guid(riid));
     return E_NOTIMPL;
 #else
-    FIXME("OpenSharedhandle can only be implemented in native Win32.\n");
+    struct d3d12_device *device = impl_from_ID3D12Device(iface);
+    HRESULT hr;
+
+    if (!object)
+        return E_INVALIDARG;
+
+    if (IsEqualGUID(riid, &IID_ID3D12Resource))
+    {
+        const dxn_shared_texture *descriptor = (const dxn_shared_texture *)handle;
+        D3D12_HEAP_PROPERTIES heap_props;
+        struct d3d12_resource *resource;
+        D3D12_RESOURCE_DESC1 desc;
+
+        if (!dxn_shared_check(descriptor, DXN_SHARED_TEXTURE_MAGIC, sizeof(*descriptor)) ||
+                descriptor->plane_count < 1 || descriptor->plane_count > DXN_SHARED_MAX_PLANES ||
+                descriptor->fd < 0)
+        {
+            WARN("Invalid dxn_shared_texture descriptor %p.\n", handle);
+            *object = NULL;
+            return E_INVALIDARG;
+        }
+
+        memset(&heap_props, 0, sizeof(heap_props));
+        heap_props.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+        memset(&desc, 0, sizeof(desc));
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = descriptor->meta.width;
+        desc.Height = descriptor->meta.height;
+        desc.DepthOrArraySize = descriptor->meta.array_size ? descriptor->meta.array_size : 1;
+        desc.MipLevels = descriptor->meta.mip_levels ? descriptor->meta.mip_levels : 1;
+        desc.Format = descriptor->meta.dxgi_format;
+        desc.SampleDesc.Count = descriptor->meta.sample_count ? descriptor->meta.sample_count : 1;
+        desc.SampleDesc.Quality = descriptor->meta.sample_quality;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+
+        if (descriptor->meta.bind_flags & D3D11_BIND_RENDER_TARGET)
+            desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        if (descriptor->meta.bind_flags & D3D11_BIND_DEPTH_STENCIL)
+        {
+            desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+            if (!(descriptor->meta.bind_flags & D3D11_BIND_SHADER_RESOURCE))
+                desc.Flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+        }
+        else
+        {
+            desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+        }
+        if (descriptor->meta.bind_flags & D3D11_BIND_UNORDERED_ACCESS)
+            desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+        hr = d3d12_resource_create_committed(device, &desc, &heap_props,
+                D3D12_HEAP_FLAG_SHARED, D3D12_RESOURCE_STATE_COMMON, NULL, 0, NULL, handle, &resource);
+        if (FAILED(hr))
+        {
+            WARN("Failed to open shared ID3D12Resource, hr %#x.\n", (int)hr);
+            *object = NULL;
+            return hr;
+        }
+
+        return return_interface(&resource->ID3D12Resource_iface, &IID_ID3D12Resource, riid, object);
+    }
+
+    FIXME("OpenSharedHandle type %s unsupported on native.\n", debugstr_guid(riid));
+    *object = NULL;
     return E_NOTIMPL;
 #endif
 }

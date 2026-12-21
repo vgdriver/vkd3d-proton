@@ -641,6 +641,8 @@ struct vkd3d_image_create_info
 #ifndef _WIN32
     uint64_t drm_modifiers[32];
     VkImageDrmFormatModifierListCreateInfoEXT modifier_list;
+    VkSubresourceLayout explicit_planes[DXN_SHARED_MAX_PLANES];
+    VkImageDrmFormatModifierExplicitCreateInfoEXT explicit_modifier;
 #endif
     VkImageCreateInfo image_info;
 };
@@ -1371,7 +1373,28 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
     }
 
 #ifndef _WIN32
-    if (resource && (resource->heap_flags & D3D12_HEAP_FLAG_SHARED) &&
+    if (resource && resource->native_import_descriptor &&
+            device->vk_info.KHR_external_memory_fd &&
+            device->vk_info.EXT_external_memory_dma_buf &&
+            device->vk_info.EXT_image_drm_format_modifier)
+    {
+        const dxn_shared_texture *imp = resource->native_import_descriptor;
+        memset(create_info->explicit_planes, 0, sizeof(create_info->explicit_planes));
+        for (i = 0; i < imp->plane_count && i < DXN_SHARED_MAX_PLANES; ++i)
+        {
+            create_info->explicit_planes[i].offset = imp->planes[i].offset;
+            create_info->explicit_planes[i].rowPitch = imp->planes[i].pitch;
+        }
+        image_info->tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+        memset(&create_info->explicit_modifier, 0, sizeof(create_info->explicit_modifier));
+        create_info->explicit_modifier.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT;
+        create_info->explicit_modifier.drmFormatModifier = imp->drm_modifier;
+        create_info->explicit_modifier.drmFormatModifierPlaneCount = imp->plane_count;
+        create_info->explicit_modifier.pPlaneLayouts = create_info->explicit_planes;
+        vk_prepend_struct(image_info, &create_info->explicit_modifier);
+        resource->flags |= VKD3D_RESOURCE_DRM_FORMAT_MODIFIER;
+    }
+    else if (resource && (resource->heap_flags & D3D12_HEAP_FLAG_SHARED) &&
             desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
             desc->SampleDesc.Count == 1 &&
             device->vk_info.KHR_external_memory_fd &&
@@ -4581,6 +4604,11 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
             &object)))
         return hr;
 
+#ifndef _WIN32
+    if (shared_handle)
+        object->native_import_descriptor = (const dxn_shared_texture *)shared_handle;
+#endif
+
     if (d3d12_resource_is_texture(object))
     {
         VkMemoryDedicatedRequirements dedicated_requirements;
@@ -4598,7 +4626,15 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
 #endif
 
         if (FAILED(hr = d3d12_resource_create_vk_resource(object, num_castable_formats, castable_formats, device)))
+        {
+#ifndef _WIN32
+            object->native_import_descriptor = NULL;
+#endif
             goto fail;
+        }
+#ifndef _WIN32
+        object->native_import_descriptor = NULL;
+#endif
 
         image_info.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2;
         image_info.pNext = NULL;
@@ -4674,11 +4710,17 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
                 allocate_info.pNext = &export_info;
             }
 #else
-            /* Native: export the dedicated allocation as a dmabuf so that
-             * CreateSharedHandle can hand out a dxn_shared_texture. */
+            /* Native: either import an external dmabuf from dxn_shared_texture
+             * (OpenSharedHandle) or export a dmabuf so CreateSharedHandle can
+             * hand out a dxn_shared_texture. */
             dedicated_requirements.prefersDedicatedAllocation = VK_TRUE;
 
-            if (device->vk_info.KHR_external_memory_fd && device->vk_info.EXT_external_memory_dma_buf)
+            if (shared_handle)
+            {
+                const dxn_shared_texture *imp = (const dxn_shared_texture *)shared_handle;
+                allocate_info.import_fd = imp->fd;
+            }
+            else if (device->vk_info.KHR_external_memory_fd && device->vk_info.EXT_external_memory_dma_buf)
             {
                 export_info.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
                 export_info.pNext = allocate_info.pNext;
@@ -5065,7 +5107,15 @@ HRESULT d3d12_resource_create_placed(struct d3d12_device *device, const D3D12_RE
     if (d3d12_resource_is_texture(object))
     {
         if (FAILED(hr = d3d12_resource_create_vk_resource(object, num_castable_formats, castable_formats, device)))
+        {
+#ifndef _WIN32
+            object->native_import_descriptor = NULL;
+#endif
             goto fail;
+        }
+#ifndef _WIN32
+        object->native_import_descriptor = NULL;
+#endif
 
         /* Align manually. This works because we padded the required allocation size reported to the app. */
         VK_CALL(vkGetImageMemoryRequirements(device->vk_device, object->res.vk_image, &memory_requirements));
